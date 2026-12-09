@@ -146,4 +146,33 @@ class PaymentRequestValidatorTest {
     assertThat(validator.validate(request("2222405343248877", 4, 2027, "GBP", 100L, cvv)))
         .containsExactly(new ValidationError("cvv", "must be 3 or 4 digits"));
   }
+
+  @Test
+  void whenIdempotencyKeyIsAbsentThenItIsValid() {
+    assertThat(validator.validateIdempotencyKey(null)).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"a", "order-1", "3f1c2b9e-6a1d-4c55-9f0e-2a7b8c9d0e1f", "key with spaces"})
+  void whenIdempotencyKeyIsPrintableAndShortEnoughThenItIsValid(String key) {
+    assertThat(validator.validateIdempotencyKey(key)).isEmpty();
+  }
+
+  @Test
+  void whenIdempotencyKeyIs255CharactersThenItIsValid() {
+    assertThat(validator.validateIdempotencyKey("k".repeat(255))).isEmpty();
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"", "tab\tkey", "new\nline", "café"})
+  void whenIdempotencyKeyIsEmptyOrNotPrintableThenItIsRejected(String key) {
+    assertThat(validator.validateIdempotencyKey(key)).containsExactly(
+        new ValidationError("Idempotency-Key", "must be 1 to 255 printable characters"));
+  }
+
+  @Test
+  void whenIdempotencyKeyIs256CharactersThenItIsRejected() {
+    assertThat(validator.validateIdempotencyKey("k".repeat(256))).containsExactly(
+        new ValidationError("Idempotency-Key", "must be 1 to 255 printable characters"));
+  }
 }

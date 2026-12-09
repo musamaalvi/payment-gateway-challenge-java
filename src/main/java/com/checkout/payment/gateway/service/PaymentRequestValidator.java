@@ -21,6 +21,7 @@ public class PaymentRequestValidator {
   private static final Pattern CARD_NUMBER = Pattern.compile("\\d{14,19}");
   private static final Pattern CVV = Pattern.compile("\\d{3,4}");
   private static final Set<String> CURRENCIES = Set.of("GBP", "USD", "EUR");
+  private static final Pattern IDEMPOTENCY_KEY = Pattern.compile("\\p{Print}{1,255}");
 
   private final Clock clock;
   private final int maxExpiryYears;
@@ -74,6 +75,18 @@ public class PaymentRequestValidator {
     }
 
     return errors;
+  }
+
+  /**
+   * Checks an Idempotency-Key header value. A missing key ({@code null}) is valid: the header is
+   * optional.
+   */
+  public List<ValidationError> validateIdempotencyKey(String key) {
+    if (key == null || IDEMPOTENCY_KEY.matcher(key).matches()) {
+      return List.of();
+    }
+    return List.of(
+        new ValidationError("Idempotency-Key", "must be 1 to 255 printable characters"));
   }
 
   // Months are compared as a running count (year * 12 + month) so any int year is safe, where

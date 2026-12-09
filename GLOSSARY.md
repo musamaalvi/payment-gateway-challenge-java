@@ -26,6 +26,14 @@ _Avoid_: Transaction, charge, order
 What a Merchant submits to the gateway asking for a Payment; it becomes a Payment only if it is valid and the Acquiring Bank gives a decision.
 _Avoid_: Payment (before a decision exists)
 
+**Idempotency Key**:
+A Merchant-chosen identifier for one intended Payment, so that sending the same Payment Request again never produces a second Payment.
+_Avoid_: Request id, reference, dedup key
+
+**Replay**:
+The gateway's answer to a repeated Payment Request carrying an Idempotency Key it has already completed: the original Payment, returned without contacting the Acquiring Bank again.
+_Avoid_: Retry (that is what the Merchant does), duplicate
+
 ## Payment outcomes
 
 **Rejected**:

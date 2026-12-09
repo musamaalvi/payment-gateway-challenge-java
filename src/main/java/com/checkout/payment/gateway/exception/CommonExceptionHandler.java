@@ -42,6 +42,22 @@ public class CommonExceptionHandler {
     return new ResponseEntity<>(new ErrorResponse("Payment not found"), HttpStatus.NOT_FOUND);
   }
 
+  @ExceptionHandler(IdempotencyKeyInUseException.class)
+  public ResponseEntity<ErrorResponse> handleKeyInUse(IdempotencyKeyInUseException ex) {
+    LOG.info(ex.getMessage());
+    return new ResponseEntity<>(new ErrorResponse(
+        "A request with this Idempotency-Key is still in progress, retry shortly"),
+        HttpStatus.CONFLICT);
+  }
+
+  @ExceptionHandler(IdempotencyKeyMismatchException.class)
+  public ResponseEntity<ErrorResponse> handleKeyMismatch(IdempotencyKeyMismatchException ex) {
+    LOG.warn(ex.getMessage());
+    return new ResponseEntity<>(new ErrorResponse(
+        "This Idempotency-Key was already used for a different request"),
+        HttpStatus.UNPROCESSABLE_ENTITY);
+  }
+
   @ExceptionHandler(AcquiringBankTimeoutException.class)
   public ResponseEntity<ErrorResponse> handleBankTimeout(AcquiringBankTimeoutException ex) {
     LOG.warn("Acquiring bank timed out", ex);
