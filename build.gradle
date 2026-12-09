@@ -15,11 +15,17 @@ repositories {
     mavenCentral()
 }
 
+// Align JUnit with the version bundled by the VS Code/Eclipse test runner (platform 1.14.x),
+// otherwise its launcher fails against Spring Boot 3.1's older junit-platform-commons.
+ext['junit-jupiter.version'] = '5.14.4'
+
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-web'
     implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:2.2.0'
 
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.wiremock:wiremock-standalone:3.3.1'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 tasks.named('test') {
