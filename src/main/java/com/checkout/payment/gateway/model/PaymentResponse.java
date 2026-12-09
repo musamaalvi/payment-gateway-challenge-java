@@ -1,6 +1,7 @@
 package com.checkout.payment.gateway.model;
 
 import com.checkout.payment.gateway.enums.PaymentStatus;
+import io.swagger.v3.oas.annotations.media.Schema;
 import java.util.UUID;
 
 /**
@@ -11,8 +12,8 @@ public record PaymentResponse(
     UUID id,
     PaymentStatus status,
     String cardNumberLastFour,
-    int expiryMonth,
-    int expiryYear,
+    @Schema(example = "4", minimum = "1", maximum = "12") int expiryMonth,
+    @Schema(example = "2030") int expiryYear,
     String currency,
     long amount) {
 

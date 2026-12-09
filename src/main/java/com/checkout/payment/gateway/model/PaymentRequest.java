@@ -1,13 +1,15 @@
 package com.checkout.payment.gateway.model;
 
+import io.swagger.v3.oas.annotations.media.Schema;
+
 /**
  * A Merchant's request for a Payment. Fields are boxed so a missing field arrives as null and is
  * reported by the validator rather than defaulting to zero.
  */
 public record PaymentRequest(
     String cardNumber,
-    Integer expiryMonth,
-    Integer expiryYear,
+    @Schema(example = "4", minimum = "1", maximum = "12") Integer expiryMonth,
+    @Schema(example = "2030") Integer expiryYear,
     String currency,
     Long amount,
     String cvv) {
