@@ -40,6 +40,10 @@ _Avoid_: Retry (that is what the Merchant does), duplicate
 A Payment Request the gateway refused because it was invalid; the Acquiring Bank is never contacted and no Payment exists.
 _Avoid_: Declined, invalid payment, failed
 
+**No Decision**:
+A Payment Request the Acquiring Bank was asked about but gave no Authorized or Declined answer, because it errored or did not reply in time; no Payment exists, and the bank may still have acted on it.
+_Avoid_: Failed, error, bank failure
+
 **Authorized**:
 The Acquiring Bank approved the Payment.
 _Avoid_: Approved, successful

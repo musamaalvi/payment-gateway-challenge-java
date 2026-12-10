@@ -78,7 +78,31 @@ A replayed Declined payment stays Declined. To genuinely try again, use a new ke
 - **Bank-side idempotency and reconciliation.** After a bank timeout the bank may have authorized the charge without us knowing, and a retry with the same key is sent to the bank again. Passing our own reference to the bank so it deduplicates would close this; the simulator does not support it.
 - **Idempotency key lifecycle.** Keys never expire (real systems keep them for about 24 hours), are global rather than per Merchant, and are lost on restart along with the in-memory store. In production the fingerprint should be a keyed HMAC rather than a plain SHA-256: card numbers have little entropy, so an unkeyed hash of one could be brute-forced.
 - **Merchant authentication.** Anyone with a payment id can currently read that payment; payments should be scoped to the Merchant that created them.
-- **Real storage**, retries, metrics and rate limiting.
+- **Real storage**, retries and rate limiting.
+- **Observability beyond the slice below**: JSON logs (`logstash-logback-encoder` on Boot 3.1), distributed tracing (Micrometer Tracing with OpenTelemetry, passing `traceparent` to the bank), a log filter that masks any 13–19 digit run as a safety net for card numbers, and dashboards and alerts.
+
+## Observability
+
+Actuator runs on a **separate port, 8091**, so it can be firewalled off from the network Merchants reach. Exposed endpoints: `health` (with `liveness` and `readiness`), `info`, `metrics` and `prometheus`.
+
+```bash
+curl localhost:8091/actuator/health/readiness
+curl localhost:8091/actuator/prometheus | grep -E '^(payments|acquiring_bank|idempotency)'
+```
+
+**Metrics** (every tag value comes from a fixed set, so Merchant input can never create new series):
+
+| Metric | Tags | Tells you |
+|---|---|---|
+| `payments.processed` | `outcome` = `authorized`, `declined`, `rejected`, `no_decision_error`, `no_decision_timeout`; `currency` = `GBP`, `USD`, `EUR` or `invalid` | Authorization and decline rates. Each Payment Request is counted once, so replays, `409`s and `422`s are not counted. |
+| `acquiring_bank.requests` (timer, with histogram buckets for p95/p99) | `result` = `authorized`, `declined`, `http_4xx`, `http_5xx`, `timeout`, `unreachable`, `unreadable` | Whether the bank is slow or failing, separately from us |
+| `idempotency.claims` | `result` = `new`, `replayed`, `in_progress`, `mismatch` | Merchant retry behaviour; many `mismatch` results point to a Merchant bug |
+
+**Logs** carry `[request_id payment_id idempotency_key]` on every line. The request id is the Merchant's `X-Request-Id` when it is valid (1–128 printable characters), otherwise a generated UUID. Either way it is returned in the `X-Request-Id` response header, so a support conversation can start from the Merchant's own logs.
+
+**There is no bank health check, on purpose.** The bank only offers `POST /payments`, so a probe would mean sending it payment requests every few seconds. Liveness and readiness depend only on the gateway itself, so a bank outage can never make an orchestrator restart or drain gateway instances: it shows up in `acquiring_bank.requests` instead.
+
+Alerts worth adding: bank `http_5xx` + `timeout` over 5% for 5 minutes; bank p99 latency over 5s (half the read timeout); decline rate at double its normal level; any bank `http_4xx` (it means our validation let something through).
 
 ## Project layout
 
@@ -91,6 +115,7 @@ src/main/java/com/checkout/payment/gateway/
   model/           request, response and Payment records
   exception/       exceptions and their HTTP mapping
   configuration/   RestTemplate, Clock, Jackson and bank properties
+  observability/   metrics, request id filter and log fields
 ```
 
 ---

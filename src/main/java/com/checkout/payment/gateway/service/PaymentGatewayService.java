@@ -3,11 +3,19 @@ package com.checkout.payment.gateway.service;
 import com.checkout.payment.gateway.client.AcquiringBankClient;
 import com.checkout.payment.gateway.client.BankDecision;
 import com.checkout.payment.gateway.enums.PaymentStatus;
+import com.checkout.payment.gateway.exception.AcquiringBankException;
+import com.checkout.payment.gateway.exception.AcquiringBankTimeoutException;
+import com.checkout.payment.gateway.exception.IdempotencyKeyInUseException;
+import com.checkout.payment.gateway.exception.IdempotencyKeyMismatchException;
 import com.checkout.payment.gateway.exception.PaymentNotFoundException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
 import com.checkout.payment.gateway.model.Payment;
 import com.checkout.payment.gateway.model.PaymentRequest;
 import com.checkout.payment.gateway.model.ValidationError;
+import com.checkout.payment.gateway.observability.LogFields;
+import com.checkout.payment.gateway.observability.PaymentMetrics;
+import com.checkout.payment.gateway.observability.PaymentMetrics.ClaimResult;
+import com.checkout.payment.gateway.observability.PaymentMetrics.Outcome;
 import com.checkout.payment.gateway.repository.IdempotencyStore;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +28,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -31,20 +40,24 @@ public class PaymentGatewayService {
   private final IdempotencyStore idempotencyStore;
   private final PaymentRequestValidator validator;
   private final AcquiringBankClient bankClient;
+  private final PaymentMetrics metrics;
 
   public PaymentGatewayService(PaymentsRepository paymentsRepository,
       IdempotencyStore idempotencyStore, PaymentRequestValidator validator,
-      AcquiringBankClient bankClient) {
+      AcquiringBankClient bankClient, PaymentMetrics metrics) {
     this.paymentsRepository = paymentsRepository;
     this.idempotencyStore = idempotencyStore;
     this.validator = validator;
     this.bankClient = bankClient;
+    this.metrics = metrics;
   }
 
   public Payment getPaymentById(UUID id) {
     LOG.debug("Requesting access to payment with ID {}", id);
-    return paymentsRepository.get(id)
+    Payment payment = paymentsRepository.get(id)
         .orElseThrow(() -> new PaymentNotFoundException(id.toString()));
+    MDC.put(LogFields.PAYMENT_ID, payment.id().toString());
+    return payment;
   }
 
   /**
@@ -62,6 +75,7 @@ public class PaymentGatewayService {
     List<ValidationError> errors = new ArrayList<>(validator.validate(request));
     errors.addAll(validator.validateIdempotencyKey(idempotencyKey));
     if (!errors.isEmpty()) {
+      metrics.paymentProcessed(Outcome.REJECTED, request.currency());
       throw new PaymentRejectedException(errors);
     }
 
@@ -69,11 +83,12 @@ public class PaymentGatewayService {
       return new ProcessedPayment(authorizeAndStore(request), false);
     }
 
-    Optional<UUID> earlierPayment = idempotencyStore.claim(idempotencyKey, fingerprint(request));
+    MDC.put(LogFields.IDEMPOTENCY_KEY, idempotencyKey);
+    Optional<UUID> earlierPayment = claim(idempotencyKey, request);
     if (earlierPayment.isPresent()) {
-      LOG.info("Replaying payment {} for idempotency key {}", earlierPayment.get(),
-          idempotencyKey);
-      return new ProcessedPayment(getPaymentById(earlierPayment.get()), true);
+      Payment payment = getPaymentById(earlierPayment.get());
+      LOG.info("Replaying payment {} for idempotency key {}", payment.id(), idempotencyKey);
+      return new ProcessedPayment(payment, true);
     }
 
     try {
@@ -86,8 +101,31 @@ public class PaymentGatewayService {
     }
   }
 
+  private Optional<UUID> claim(String idempotencyKey, PaymentRequest request) {
+    try {
+      Optional<UUID> earlierPayment = idempotencyStore.claim(idempotencyKey, fingerprint(request));
+      metrics.idempotencyClaim(earlierPayment.isPresent() ? ClaimResult.REPLAYED : ClaimResult.NEW);
+      return earlierPayment;
+    } catch (IdempotencyKeyInUseException e) {
+      metrics.idempotencyClaim(ClaimResult.IN_PROGRESS);
+      throw e;
+    } catch (IdempotencyKeyMismatchException e) {
+      metrics.idempotencyClaim(ClaimResult.MISMATCH);
+      throw e;
+    }
+  }
+
   private Payment authorizeAndStore(PaymentRequest request) {
-    BankDecision decision = bankClient.authorize(request);
+    BankDecision decision;
+    try {
+      decision = bankClient.authorize(request);
+    } catch (AcquiringBankTimeoutException e) {
+      metrics.paymentProcessed(Outcome.NO_DECISION_TIMEOUT, request.currency());
+      throw e;
+    } catch (AcquiringBankException e) {
+      metrics.paymentProcessed(Outcome.NO_DECISION_ERROR, request.currency());
+      throw e;
+    }
 
     String cardNumber = request.cardNumber();
     Payment payment = new Payment(
@@ -101,6 +139,9 @@ public class PaymentGatewayService {
         decision.authorizationCode());
     paymentsRepository.add(payment);
 
+    MDC.put(LogFields.PAYMENT_ID, payment.id().toString());
+    metrics.paymentProcessed(
+        decision.authorized() ? Outcome.AUTHORIZED : Outcome.DECLINED, request.currency());
     LOG.info("Payment {} {}", payment.id(), payment.status());
     return payment;
   }

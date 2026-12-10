@@ -3,6 +3,8 @@ package com.checkout.payment.gateway.exception;
 import com.checkout.payment.gateway.model.ErrorResponse;
 import com.checkout.payment.gateway.model.RejectedResponse;
 import com.checkout.payment.gateway.model.ValidationError;
+import com.checkout.payment.gateway.observability.PaymentMetrics;
+import com.checkout.payment.gateway.observability.PaymentMetrics.Outcome;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import java.util.List;
 import java.util.Optional;
@@ -19,6 +21,12 @@ public class CommonExceptionHandler {
 
   private static final Logger LOG = LoggerFactory.getLogger(CommonExceptionHandler.class);
 
+  private final PaymentMetrics metrics;
+
+  public CommonExceptionHandler(PaymentMetrics metrics) {
+    this.metrics = metrics;
+  }
+
   @ExceptionHandler(PaymentRejectedException.class)
   public ResponseEntity<RejectedResponse> handleRejected(PaymentRejectedException ex) {
     LOG.info("Payment request rejected: {}", ex.getErrors());
@@ -27,12 +35,14 @@ public class CommonExceptionHandler {
 
   // Malformed JSON, wrong JSON types and out-of-range numbers are Rejected like any other invalid
   // input. The exception message is not echoed back because it can contain the submitted values.
+  // These never reach the service, so they are counted here; the currency could not be read.
   @ExceptionHandler(HttpMessageNotReadableException.class)
   public ResponseEntity<RejectedResponse> handleUnreadable(HttpMessageNotReadableException ex) {
     ValidationError error = fieldOf(ex)
         .map(field -> new ValidationError(field, "has an invalid type or value"))
         .orElse(new ValidationError("body", "must be a valid JSON object"));
     LOG.info("Payment request rejected: {}", error);
+    metrics.paymentProcessed(Outcome.REJECTED, null);
     return new ResponseEntity<>(new RejectedResponse(List.of(error)), HttpStatus.BAD_REQUEST);
   }
 
