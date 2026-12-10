@@ -1,0 +1,13 @@
+{
+  "request": {
+    "urlPattern": ".*"
+  },
+  "response": {
+    "proxyBaseUrl": "http://host.docker.internal:8080",
+    "delayDistribution": {
+      "type": "uniform",
+      "lower": 2000,
+      "upper": 8000
+    }
+  }
+}

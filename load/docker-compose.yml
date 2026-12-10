@@ -1,0 +1,15 @@
+# The slow bank for the slow-bank load test: passes every request through to the real bank
+# simulator (started by the root docker-compose.yml) after a 2-8s delay.
+services:
+  slow_bank:
+    container_name: slow_bank
+    image: wiremock/wiremock:3.3.1
+    ports:
+      - "8081:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: --no-request-journal --max-request-journal-entries 0 --container-threads 500 --async-response-enabled true
+    volumes:
+      - type: bind
+        source: ./wiremock
+        target: /home/wiremock

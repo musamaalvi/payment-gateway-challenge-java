@@ -104,6 +104,46 @@ curl localhost:8091/actuator/prometheus | grep -E '^(payments|acquiring_bank|ide
 
 Alerts worth adding: bank `http_5xx` + `timeout` over 5% for 5 minutes; bank p99 latency over 5s (half the read timeout); decline rate at double its normal level; any bank `http_4xx` (it means our validation let something through).
 
+## Load testing
+
+A [k6](https://k6.io) script runs in Docker, so nothing needs installing:
+
+```bash
+./gradlew bootRun                         # steady and spike
+load/run.sh steady
+load/run.sh spike
+
+./gradlew bootRun --args='--acquiring-bank.base-url=http://localhost:8081'   # slow-bank
+load/run.sh slow-bank                     # 50 req/s
+RATE=100 load/run.sh slow-bank            # past the point where threads run out
+```
+
+- **Traffic mix per request:** 60% new payments (about 75% authorized, 20% declined, 5% bank 503, chosen by the card's last digit), 10% Rejected, 15% `GET` of a payment the same virtual user created, 10% retry with the same `Idempotency-Key`, 5% two identical requests with one key sent concurrently.
+- **Load is arrival-rate** (requests per second regardless of how fast replies come back), so a slow gateway does not quietly receive less traffic.
+- **Error metric:** each request type has its own expected statuses (Rejected expects `400`, a 503 card expects `502`, a concurrent duplicate expects `201` or `409`). `unexpected_responses` counts anything else. The idempotency checks also confirm that a retry returns the same id and that two concurrent duplicates never create two Payments.
+- **The slow bank** is a WireMock proxy (`load/docker-compose.yml`) in front of the real simulator, adding a uniform 2–8s delay. The runner checks the gateway is pointing at the right bank before starting.
+- Raw k6 summaries are written to `load/results/` (gitignored).
+
+### Results
+
+MacBook, 10 cores, 16 GB; gateway via `bootRun`; k6 and the simulator in Docker Desktop. 2026-12-10.
+
+| Scenario | Load | Served | p50 | p95 | p99 | `GET` p95 | Unexpected | Thresholds |
+|---|---|---|---|---|---|---|---|---|
+| steady | 50 req/s, 2 min | 54 req/s | 5.8 ms | 12 ms | 22 ms | 4.7 ms | 0% | Pass (p95 < 300 ms, < 1%) |
+| spike | 10 → 300 → 10 req/s | 186 req/s avg | 3.0 ms | 7.2 ms | 14 ms | 3.1 ms | 0.14% (connection timeouts) | Pass (p95 < 1 s, < 1%) |
+| slow-bank | 50 req/s, bank 2–8 s | 50 req/s | 3.4 s | 7.6 s | 7.9 s | 6.9 ms (p99 175 ms) | 0.08% | n/a (exploratory) |
+| slow-bank | 100 req/s, bank 2–8 s | **54 req/s**, 1,561 dropped | 17 s | 31 s | 33 s | **28 s** | 0.2% | n/a (exploratory) |
+
+("Served" counts HTTP requests, so retries and concurrent duplicates count twice.)
+
+**What this shows**
+
+- **The gateway itself is fast.** With an instant bank, every request type stays under 15 ms at p95 even at 300 req/s. Idempotency held under load: no retry or concurrent duplicate ever produced two Payments.
+- **A slow bank exhausts the gateway's threads.** Each bank call holds one of Tomcat's 200 request threads for its full duration. At 50 req/s about 190 are busy and the gateway copes; at 100 req/s it runs out. Requests that never touch the bank (`GET`, Rejected) then wait about 14 s at p50 just for a thread, and payments take longer than the 10 s bank timeout because most of the time is spent queued inside the gateway. Throughput is capped at roughly 200 threads ÷ 5 s ≈ 40 bank calls/s, whatever the arrival rate.
+- **Fixes to consider:** a lower bank timeout; a bulkhead that caps concurrent bank calls and fails fast with `503` when full, so reads and Rejected requests keep their threads; HTTP connection pooling for the bank client (it currently uses `SimpleClientHttpRequestFactory`, with no pool); and turning on Tomcat thread metrics (`server.tomcat.mbeanregistry.enabled=true`) so thread saturation is visible in `/actuator/prometheus`.
+- **Caveat:** the small number of failed requests in spike and slow-bank were `dial: i/o timeout` errors that never reached the gateway, and steady had one 19 s connection setup. These look like Docker Desktop's port forwarding from the k6 container to the host rather than the gateway, but that is not confirmed. Running k6 natively, or the gateway in Docker on the same network, would rule it out.
+
 ## Project layout
 
 ```
