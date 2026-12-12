@@ -3,18 +3,24 @@ package com.checkout.payment.gateway.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.checkout.payment.gateway.client.BankOutcome;
 import com.checkout.payment.gateway.client.BankOutcome.Decided;
-import com.checkout.payment.gateway.client.BankOutcome.NoDecision;
 import com.checkout.payment.gateway.client.BankOutcome.Reason;
 import com.checkout.payment.gateway.client.FakeAcquiringBank;
 import com.checkout.payment.gateway.enums.PaymentStatus;
-import com.checkout.payment.gateway.exception.IdempotencyKeyInUseException;
-import com.checkout.payment.gateway.exception.NoDecisionException;
 import com.checkout.payment.gateway.model.Payment;
 import com.checkout.payment.gateway.model.PaymentRequest;
+import com.checkout.payment.gateway.model.ValidationError;
 import com.checkout.payment.gateway.observability.PaymentMetrics;
 import com.checkout.payment.gateway.repository.IdempotencyStore;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
+import com.checkout.payment.gateway.service.PaymentRequestResult.Created;
+import com.checkout.payment.gateway.service.PaymentRequestResult.KeyInUse;
+import com.checkout.payment.gateway.service.PaymentRequestResult.KeyMismatch;
+import com.checkout.payment.gateway.service.PaymentRequestResult.NoDecision;
+import com.checkout.payment.gateway.service.PaymentRequestResult.Rejected;
+import com.checkout.payment.gateway.service.PaymentRequestResult.Replayed;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Instant;
@@ -26,7 +32,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 /**
- * The payment flow against an in-memory Acquiring Bank: no Spring, no HTTP, no waiting.
+ * The payment flow against an in-memory Acquiring Bank: no Spring, no HTTP, no waiting. Every
+ * outcome is a {@link PaymentRequestResult}, so each test asserts on the value returned.
  */
 class PaymentGatewayServiceTest {
 
@@ -59,18 +66,29 @@ class PaymentGatewayServiceTest {
     return new PaymentRequest("2222405343248877", 4, 2027, "GBP", 1050L, "123");
   }
 
+  private static PaymentRequest validRequest(long amount) {
+    return new PaymentRequest("2222405343248877", 4, 2027, "GBP", amount, "123");
+  }
+
   private double processed(String outcome) {
-    var counter = registry.find(PaymentMetrics.PAYMENTS_PROCESSED).tag("outcome", outcome)
+    Counter counter = registry.find(PaymentMetrics.PAYMENTS_PROCESSED).tag("outcome", outcome)
         .counter();
     return counter == null ? 0 : counter.count();
   }
 
+  private double processedTotal() {
+    return registry.find(PaymentMetrics.PAYMENTS_PROCESSED).counters().stream()
+        .mapToDouble(Counter::count).sum();
+  }
+
   @Test
-  void whenBankAuthorizesThenAnAuthorizedPaymentIsStored() {
+  void whenBankAuthorizesThenAnAuthorizedPaymentIsCreatedAndCounted() {
     bank.willReturn(new Decided(true, "auth-1"));
 
-    Payment payment = service.processPayment(validRequest(), null).payment();
+    PaymentRequestResult result = service.processPayment(validRequest(), null);
 
+    assertThat(result).isInstanceOf(Created.class);
+    Payment payment = ((Created) result).payment();
     assertThat(payment.status()).isEqualTo(PaymentStatus.AUTHORIZED);
     assertThat(payment.cardNumberLastFour()).isEqualTo("8877");
     assertThat(payment.authorizationCode()).isEqualTo("auth-1");
@@ -79,50 +97,77 @@ class PaymentGatewayServiceTest {
   }
 
   @Test
-  void whenBankDeclinesThenADeclinedPaymentIsStored() {
+  void whenBankDeclinesThenADeclinedPaymentIsCreatedAndCounted() {
     bank.willReturn(new Decided(false, ""));
 
-    Payment payment = service.processPayment(validRequest(), null).payment();
+    PaymentRequestResult result = service.processPayment(validRequest(), null);
 
-    assertThat(payment.status()).isEqualTo(PaymentStatus.DECLINED);
-    assertThat(payments.added).containsExactly(payment);
+    assertThat(((Created) result).payment().status()).isEqualTo(PaymentStatus.DECLINED);
+    assertThat(payments.added).hasSize(1);
+    assertThat(processed("declined")).isEqualTo(1);
+  }
+
+  @Test
+  void whenRequestIsInvalidThenItIsRejectedWithoutAskingTheBank() {
+    PaymentRequestResult result = service.processPayment(validRequest(0), "k".repeat(256));
+
+    assertThat(result).isInstanceOf(Rejected.class);
+    assertThat(((Rejected) result).errors()).extracting(ValidationError::field)
+        .containsExactly("amount", "Idempotency-Key");
+    assertThat(bank.calls()).isZero();
+    assertThat(payments.added).isEmpty();
+    assertThat(processed("rejected")).isEqualTo(1);
   }
 
   @ParameterizedTest
   @EnumSource(Reason.class)
-  void whenBankGivesNoDecisionThenNothingIsStoredAndTheReasonIsReported(Reason reason) {
-    bank.willReturn(new NoDecision(reason));
+  void whenBankGivesNoDecisionThenNothingIsStoredAndTheReasonIsReturned(Reason reason) {
+    bank.willReturn(new BankOutcome.NoDecision(reason));
 
-    assertThatThrownBy(() -> service.processPayment(validRequest(), null))
-        .isInstanceOfSatisfying(NoDecisionException.class,
-            e -> assertThat(e.getReason()).isEqualTo(reason));
+    PaymentRequestResult result = service.processPayment(validRequest(), null);
 
+    assertThat(result).isEqualTo(new NoDecision(reason));
     assertThat(payments.added).isEmpty();
     assertThat(processed("no_decision_" + reason.name().toLowerCase())).isEqualTo(1);
   }
 
   @Test
   void whenBankGaveNoDecisionThenARetryWithTheSameKeyReachesTheBankAgain() {
-    bank.willReturn(new NoDecision(Reason.TIMEOUT));
-    assertThatThrownBy(() -> service.processPayment(validRequest(), "key-1"))
-        .isInstanceOf(NoDecisionException.class);
+    bank.willReturn(new BankOutcome.NoDecision(Reason.TIMEOUT));
+    assertThat(service.processPayment(validRequest(), "key-1")).isInstanceOf(NoDecision.class);
 
     bank.willReturn(new Decided(true, "auth-1"));
-    ProcessedPayment retry = service.processPayment(validRequest(), "key-1");
+    PaymentRequestResult retry = service.processPayment(validRequest(), "key-1");
 
-    assertThat(retry.replayed()).isFalse();
-    assertThat(retry.payment().status()).isEqualTo(PaymentStatus.AUTHORIZED);
+    assertThat(retry).isInstanceOf(Created.class);
     assertThat(bank.calls()).isEqualTo(2);
   }
 
   @Test
-  void whenBankDecidedThenARetryWithTheSameKeyIsReplayedWithoutCallingTheBank() {
-    Payment first = service.processPayment(validRequest(), "key-1").payment();
+  void whenRequestWasRejectedThenACorrectedRetryWithTheSameKeyIsProcessed() {
+    assertThat(service.processPayment(validRequest(0), "key-1")).isInstanceOf(Rejected.class);
 
-    ProcessedPayment retry = service.processPayment(validRequest(), "key-1");
+    assertThat(service.processPayment(validRequest(1050), "key-1")).isInstanceOf(Created.class);
+  }
 
-    assertThat(retry.replayed()).isTrue();
-    assertThat(retry.payment()).isEqualTo(first);
+  @Test
+  void whenBankDecidedThenARetryIsReplayedWithoutCallingTheBankOrCountingAgain() {
+    Payment first = ((Created) service.processPayment(validRequest(), "key-1")).payment();
+    double countedAfterFirst = processedTotal();
+
+    PaymentRequestResult retry = service.processPayment(validRequest(), "key-1");
+
+    assertThat(retry).isEqualTo(new Replayed(first));
+    assertThat(bank.calls()).isEqualTo(1);
+    assertThat(processedTotal()).isEqualTo(countedAfterFirst);
+  }
+
+  @Test
+  void whenKeyIsReusedForADifferentRequestThenItIsAMismatch() {
+    service.processPayment(validRequest(1050), "key-1");
+
+    assertThat(service.processPayment(validRequest(9900), "key-1"))
+        .isEqualTo(new KeyMismatch());
     assertThat(bank.calls()).isEqualTo(1);
   }
 
@@ -135,8 +180,7 @@ class PaymentGatewayServiceTest {
         .isInstanceOf(IllegalStateException.class);
 
     payments.failOnAdd = false;
-    assertThatThrownBy(() -> service.processPayment(validRequest(), "key-1"))
-        .isInstanceOf(IdempotencyKeyInUseException.class);
+    assertThat(service.processPayment(validRequest(), "key-1")).isEqualTo(new KeyInUse());
     assertThat(bank.calls()).isEqualTo(1);
   }
 }

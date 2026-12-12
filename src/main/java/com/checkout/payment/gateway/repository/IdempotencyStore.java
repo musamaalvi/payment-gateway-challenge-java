@@ -1,9 +1,6 @@
 package com.checkout.payment.gateway.repository;
 
-import com.checkout.payment.gateway.exception.IdempotencyKeyInUseException;
-import com.checkout.payment.gateway.exception.IdempotencyKeyMismatchException;
 import java.util.Map;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.stereotype.Repository;
@@ -22,26 +19,39 @@ public class IdempotencyStore {
 
   private final Map<String, Entry> entries = new ConcurrentHashMap<>();
 
-  /**
-   * Claims {@code key} for a request with the given fingerprint.
-   *
-   * @return empty if the caller now holds the key and should process the request, or the id of
-   *     the Payment the key already produced, which the caller should Replay
-   * @throws IdempotencyKeyMismatchException if the key was used for a different request
-   * @throws IdempotencyKeyInUseException if another request holding the key is still in progress
-   */
-  public Optional<UUID> claim(String key, String fingerprint) {
+  /** The answer to a claim. */
+  public sealed interface Claim {
+
+    /** The caller now holds the key and should process the request. */
+    record Claimed() implements Claim {
+    }
+
+    /** The key already produced this Payment, which the caller should Replay. */
+    record Completed(UUID paymentId) implements Claim {
+    }
+
+    /** Another request holding the key is still in progress. */
+    record InProgress() implements Claim {
+    }
+
+    /** The key was used for a different request. A mismatch wins over in progress. */
+    record Mismatch() implements Claim {
+    }
+  }
+
+  /** Claims {@code key} for a request with the given fingerprint. */
+  public Claim claim(String key, String fingerprint) {
     Entry existing = entries.putIfAbsent(key, new Entry(fingerprint, null));
     if (existing == null) {
-      return Optional.empty();
+      return new Claim.Claimed();
     }
     if (!existing.fingerprint().equals(fingerprint)) {
-      throw new IdempotencyKeyMismatchException(key);
+      return new Claim.Mismatch();
     }
     if (existing.paymentId() == null) {
-      throw new IdempotencyKeyInUseException(key);
+      return new Claim.InProgress();
     }
-    return Optional.of(existing.paymentId());
+    return new Claim.Completed(existing.paymentId());
   }
 
   public void complete(String key, UUID paymentId) {

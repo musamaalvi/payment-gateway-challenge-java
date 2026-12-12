@@ -27,12 +27,6 @@ public class CommonExceptionHandler {
     this.metrics = metrics;
   }
 
-  @ExceptionHandler(PaymentRejectedException.class)
-  public ResponseEntity<RejectedResponse> handleRejected(PaymentRejectedException ex) {
-    LOG.info("Payment request rejected: {}", ex.getErrors());
-    return new ResponseEntity<>(new RejectedResponse(ex.getErrors()), HttpStatus.BAD_REQUEST);
-  }
-
   // Malformed JSON, wrong JSON types and out-of-range numbers are Rejected like any other invalid
   // input. The exception message is not echoed back because it can contain the submitted values.
   // These never reach the service, so they are counted here; the currency could not be read.
@@ -50,35 +44,6 @@ public class CommonExceptionHandler {
   public ResponseEntity<ErrorResponse> handleNotFound(PaymentNotFoundException ex) {
     LOG.debug(ex.getMessage());
     return new ResponseEntity<>(new ErrorResponse("Payment not found"), HttpStatus.NOT_FOUND);
-  }
-
-  @ExceptionHandler(IdempotencyKeyInUseException.class)
-  public ResponseEntity<ErrorResponse> handleKeyInUse(IdempotencyKeyInUseException ex) {
-    LOG.info(ex.getMessage());
-    return new ResponseEntity<>(new ErrorResponse(
-        "A request with this Idempotency-Key is still in progress, retry shortly"),
-        HttpStatus.CONFLICT);
-  }
-
-  @ExceptionHandler(IdempotencyKeyMismatchException.class)
-  public ResponseEntity<ErrorResponse> handleKeyMismatch(IdempotencyKeyMismatchException ex) {
-    LOG.warn(ex.getMessage());
-    return new ResponseEntity<>(new ErrorResponse(
-        "This Idempotency-Key was already used for a different request"),
-        HttpStatus.UNPROCESSABLE_ENTITY);
-  }
-
-  // The bank adapter has already logged why; this only chooses what the Merchant sees.
-  @ExceptionHandler(NoDecisionException.class)
-  public ResponseEntity<ErrorResponse> handleNoDecision(NoDecisionException ex) {
-    return switch (ex.getReason()) {
-      case TIMEOUT -> new ResponseEntity<>(
-          new ErrorResponse("The acquiring bank did not respond in time"),
-          HttpStatus.GATEWAY_TIMEOUT);
-      case ERROR -> new ResponseEntity<>(
-          new ErrorResponse("The acquiring bank could not process the payment"),
-          HttpStatus.BAD_GATEWAY);
-    };
   }
 
   private static Optional<String> fieldOf(HttpMessageNotReadableException ex) {
