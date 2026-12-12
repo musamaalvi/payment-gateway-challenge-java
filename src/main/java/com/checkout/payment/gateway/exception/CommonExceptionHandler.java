@@ -68,19 +68,17 @@ public class CommonExceptionHandler {
         HttpStatus.UNPROCESSABLE_ENTITY);
   }
 
-  @ExceptionHandler(AcquiringBankTimeoutException.class)
-  public ResponseEntity<ErrorResponse> handleBankTimeout(AcquiringBankTimeoutException ex) {
-    LOG.warn("Acquiring bank timed out", ex);
-    return new ResponseEntity<>(new ErrorResponse("The acquiring bank did not respond in time"),
-        HttpStatus.GATEWAY_TIMEOUT);
-  }
-
-  @ExceptionHandler(AcquiringBankException.class)
-  public ResponseEntity<ErrorResponse> handleBankFailure(AcquiringBankException ex) {
-    LOG.warn("Acquiring bank failed", ex);
-    return new ResponseEntity<>(
-        new ErrorResponse("The acquiring bank could not process the payment"),
-        HttpStatus.BAD_GATEWAY);
+  // The bank adapter has already logged why; this only chooses what the Merchant sees.
+  @ExceptionHandler(NoDecisionException.class)
+  public ResponseEntity<ErrorResponse> handleNoDecision(NoDecisionException ex) {
+    return switch (ex.getReason()) {
+      case TIMEOUT -> new ResponseEntity<>(
+          new ErrorResponse("The acquiring bank did not respond in time"),
+          HttpStatus.GATEWAY_TIMEOUT);
+      case ERROR -> new ResponseEntity<>(
+          new ErrorResponse("The acquiring bank could not process the payment"),
+          HttpStatus.BAD_GATEWAY);
+    };
   }
 
   private static Optional<String> fieldOf(HttpMessageNotReadableException ex) {

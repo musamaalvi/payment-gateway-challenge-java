@@ -1,12 +1,14 @@
 package com.checkout.payment.gateway.service;
 
-import com.checkout.payment.gateway.client.AcquiringBankClient;
-import com.checkout.payment.gateway.client.BankDecision;
+import com.checkout.payment.gateway.client.AcquiringBank;
+import com.checkout.payment.gateway.client.BankOutcome;
+import com.checkout.payment.gateway.client.BankOutcome.Decided;
+import com.checkout.payment.gateway.client.BankOutcome.NoDecision;
+import com.checkout.payment.gateway.client.BankOutcome.Reason;
 import com.checkout.payment.gateway.enums.PaymentStatus;
-import com.checkout.payment.gateway.exception.AcquiringBankException;
-import com.checkout.payment.gateway.exception.AcquiringBankTimeoutException;
 import com.checkout.payment.gateway.exception.IdempotencyKeyInUseException;
 import com.checkout.payment.gateway.exception.IdempotencyKeyMismatchException;
+import com.checkout.payment.gateway.exception.NoDecisionException;
 import com.checkout.payment.gateway.exception.PaymentNotFoundException;
 import com.checkout.payment.gateway.exception.PaymentRejectedException;
 import com.checkout.payment.gateway.model.Payment;
@@ -39,16 +41,16 @@ public class PaymentGatewayService {
   private final PaymentsRepository paymentsRepository;
   private final IdempotencyStore idempotencyStore;
   private final PaymentRequestValidator validator;
-  private final AcquiringBankClient bankClient;
+  private final AcquiringBank bank;
   private final PaymentMetrics metrics;
 
   public PaymentGatewayService(PaymentsRepository paymentsRepository,
       IdempotencyStore idempotencyStore, PaymentRequestValidator validator,
-      AcquiringBankClient bankClient, PaymentMetrics metrics) {
+      AcquiringBank bank, PaymentMetrics metrics) {
     this.paymentsRepository = paymentsRepository;
     this.idempotencyStore = idempotencyStore;
     this.validator = validator;
-    this.bankClient = bankClient;
+    this.bank = bank;
     this.metrics = metrics;
   }
 
@@ -80,7 +82,7 @@ public class PaymentGatewayService {
     }
 
     if (idempotencyKey == null) {
-      return new ProcessedPayment(authorizeAndStore(request), false);
+      return new ProcessedPayment(authorizeAndStore(request, null), false);
     }
 
     MDC.put(LogFields.IDEMPOTENCY_KEY, idempotencyKey);
@@ -91,14 +93,9 @@ public class PaymentGatewayService {
       return new ProcessedPayment(payment, true);
     }
 
-    try {
-      Payment payment = authorizeAndStore(request);
-      idempotencyStore.complete(idempotencyKey, payment.id());
-      return new ProcessedPayment(payment, false);
-    } catch (RuntimeException e) {
-      idempotencyStore.release(idempotencyKey);
-      throw e;
-    }
+    Payment payment = authorizeAndStore(request, idempotencyKey);
+    idempotencyStore.complete(idempotencyKey, payment.id());
+    return new ProcessedPayment(payment, false);
   }
 
   private Optional<UUID> claim(String idempotencyKey, PaymentRequest request) {
@@ -115,17 +112,22 @@ public class PaymentGatewayService {
     }
   }
 
-  private Payment authorizeAndStore(PaymentRequest request) {
-    BankDecision decision;
-    try {
-      decision = bankClient.authorize(request);
-    } catch (AcquiringBankTimeoutException e) {
-      metrics.paymentProcessed(Outcome.NO_DECISION_TIMEOUT, request.currency());
-      throw e;
-    } catch (AcquiringBankException e) {
-      metrics.paymentProcessed(Outcome.NO_DECISION_ERROR, request.currency());
-      throw e;
+  /**
+   * Asks the bank and stores the Payment if it decided. On No Decision nothing is stored and the
+   * Idempotency Key, if any, is released so the Merchant can retry. Only No Decision releases it:
+   * once the bank has decided, a retry must never reach the bank again (docs/adr/0002).
+   */
+  private Payment authorizeAndStore(PaymentRequest request, String idempotencyKey) {
+    BankOutcome outcome = bank.authorize(request);
+    if (outcome instanceof NoDecision noDecision) {
+      if (idempotencyKey != null) {
+        idempotencyStore.release(idempotencyKey);
+      }
+      metrics.paymentProcessed(noDecision.reason() == Reason.TIMEOUT
+          ? Outcome.NO_DECISION_TIMEOUT : Outcome.NO_DECISION_ERROR, request.currency());
+      throw new NoDecisionException(noDecision.reason());
     }
+    Decided decision = (Decided) outcome;
 
     String cardNumber = request.cardNumber();
     Payment payment = new Payment(

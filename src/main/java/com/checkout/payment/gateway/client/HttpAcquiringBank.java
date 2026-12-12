@@ -1,7 +1,8 @@
 package com.checkout.payment.gateway.client;
 
-import com.checkout.payment.gateway.exception.AcquiringBankException;
-import com.checkout.payment.gateway.exception.AcquiringBankTimeoutException;
+import com.checkout.payment.gateway.client.BankOutcome.Decided;
+import com.checkout.payment.gateway.client.BankOutcome.NoDecision;
+import com.checkout.payment.gateway.client.BankOutcome.Reason;
 import com.checkout.payment.gateway.model.PaymentRequest;
 import com.checkout.payment.gateway.observability.PaymentMetrics;
 import com.checkout.payment.gateway.observability.PaymentMetrics.BankResult;
@@ -17,24 +18,24 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 
 /**
- * Asks the Acquiring Bank to decide on a payment. Either returns a decision or throws: anything
- * other than an explicit {@code authorized: true/false} counts as no decision. Every call is
- * timed and recorded by its result.
+ * The Acquiring Bank over HTTP. Anything other than an explicit {@code authorized: true/false}
+ * is No Decision. Every call is timed and recorded by its result.
  */
 @Component
-public class AcquiringBankClient {
+public class HttpAcquiringBank implements AcquiringBank {
 
-  private static final Logger LOG = LoggerFactory.getLogger(AcquiringBankClient.class);
+  private static final Logger LOG = LoggerFactory.getLogger(HttpAcquiringBank.class);
 
   private final RestTemplate restTemplate;
   private final PaymentMetrics metrics;
 
-  public AcquiringBankClient(RestTemplate bankRestTemplate, PaymentMetrics metrics) {
+  public HttpAcquiringBank(RestTemplate bankRestTemplate, PaymentMetrics metrics) {
     this.restTemplate = bankRestTemplate;
     this.metrics = metrics;
   }
 
-  public BankDecision authorize(PaymentRequest request) {
+  @Override
+  public BankOutcome authorize(PaymentRequest request) {
     BankPaymentRequest bankRequest = new BankPaymentRequest(
         request.cardNumber(),
         String.format("%02d/%d", request.expiryMonth(), request.expiryYear()),
@@ -49,29 +50,32 @@ public class AcquiringBankClient {
     } catch (HttpClientErrorException e) {
       // The bank rejected what we sent, so our own validation let something through.
       LOG.error("Acquiring bank rejected our request {}: {}", bankRequest, e.getStatusCode());
-      metrics.bankRequestFinished(sample, BankResult.HTTP_4XX);
-      throw new AcquiringBankException("Acquiring bank rejected the request", e);
+      return noDecision(sample, BankResult.HTTP_4XX, Reason.ERROR, e);
     } catch (HttpServerErrorException e) {
-      metrics.bankRequestFinished(sample, BankResult.HTTP_5XX);
-      throw new AcquiringBankException("Acquiring bank returned " + e.getStatusCode(), e);
+      return noDecision(sample, BankResult.HTTP_5XX, Reason.ERROR, e);
     } catch (ResourceAccessException e) {
       if (e.getCause() instanceof SocketTimeoutException) {
-        metrics.bankRequestFinished(sample, BankResult.TIMEOUT);
-        throw new AcquiringBankTimeoutException("Acquiring bank timed out", e);
+        return noDecision(sample, BankResult.TIMEOUT, Reason.TIMEOUT, e);
       }
-      metrics.bankRequestFinished(sample, BankResult.UNREACHABLE);
-      throw new AcquiringBankException("Acquiring bank unreachable", e);
+      return noDecision(sample, BankResult.UNREACHABLE, Reason.ERROR, e);
     } catch (RestClientException e) {
-      metrics.bankRequestFinished(sample, BankResult.UNREADABLE);
-      throw new AcquiringBankException("Acquiring bank call failed", e);
+      return noDecision(sample, BankResult.UNREADABLE, Reason.ERROR, e);
     }
 
     if (response == null || response.authorized() == null) {
+      LOG.warn("Acquiring bank response had no decision: {}", response);
       metrics.bankRequestFinished(sample, BankResult.UNREADABLE);
-      throw new AcquiringBankException("Acquiring bank response had no decision: " + response);
+      return new NoDecision(Reason.ERROR);
     }
     metrics.bankRequestFinished(sample,
         response.authorized() ? BankResult.AUTHORIZED : BankResult.DECLINED);
-    return new BankDecision(response.authorized(), response.authorizationCode());
+    return new Decided(response.authorized(), response.authorizationCode());
+  }
+
+  private NoDecision noDecision(Timer.Sample sample, BankResult result, Reason reason,
+      RestClientException cause) {
+    LOG.warn("Acquiring bank gave no decision ({})", result, cause);
+    metrics.bankRequestFinished(sample, result);
+    return new NoDecision(reason);
   }
 }
