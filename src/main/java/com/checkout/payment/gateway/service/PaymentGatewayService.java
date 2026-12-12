@@ -11,21 +11,14 @@ import com.checkout.payment.gateway.model.PaymentRequest;
 import com.checkout.payment.gateway.model.ValidationError;
 import com.checkout.payment.gateway.observability.LogFields;
 import com.checkout.payment.gateway.observability.PaymentMetrics;
-import com.checkout.payment.gateway.observability.PaymentMetrics.ClaimResult;
 import com.checkout.payment.gateway.observability.PaymentMetrics.Outcome;
-import com.checkout.payment.gateway.repository.IdempotencyStore;
-import com.checkout.payment.gateway.repository.IdempotencyStore.Claim;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Created;
 import com.checkout.payment.gateway.service.PaymentRequestResult.KeyInUse;
 import com.checkout.payment.gateway.service.PaymentRequestResult.KeyMismatch;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Rejected;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Replayed;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
@@ -39,17 +32,17 @@ public class PaymentGatewayService {
   private static final Logger LOG = LoggerFactory.getLogger(PaymentGatewayService.class);
 
   private final PaymentsRepository paymentsRepository;
-  private final IdempotencyStore idempotencyStore;
   private final PaymentRequestValidator validator;
+  private final Idempotency idempotency;
   private final AcquiringBank bank;
   private final PaymentMetrics metrics;
 
   public PaymentGatewayService(PaymentsRepository paymentsRepository,
-      IdempotencyStore idempotencyStore, PaymentRequestValidator validator,
-      AcquiringBank bank, PaymentMetrics metrics) {
+      PaymentRequestValidator validator, Idempotency idempotency, AcquiringBank bank,
+      PaymentMetrics metrics) {
     this.paymentsRepository = paymentsRepository;
-    this.idempotencyStore = idempotencyStore;
     this.validator = validator;
+    this.idempotency = idempotency;
     this.bank = bank;
     this.metrics = metrics;
   }
@@ -67,9 +60,8 @@ public class PaymentGatewayService {
    * Payment. Nothing is stored if the request is Rejected or the bank gives No Decision (see
    * docs/adr/0001).
    *
-   * <p>With an Idempotency Key, a request already completed under that key is Replayed without
-   * calling the bank. The key is released only on No Decision, so the Merchant can retry with it
-   * (see docs/adr/0002); a Rejected request never claims it.
+   * <p>With an Idempotency Key, the request runs under {@link Idempotency}: a key already
+   * completed is Replayed without calling the bank. A Rejected request never claims a key.
    *
    * @param idempotencyKey the Merchant's Idempotency Key, or null if none was sent
    * @return how the Payment Request ended; never throws for an expected outcome
@@ -87,41 +79,13 @@ public class PaymentGatewayService {
       return new Rejected(errors);
     }
 
-    if (idempotencyKey == null) {
-      return authorizeAndStore(request, null);
-    }
-
-    MDC.put(LogFields.IDEMPOTENCY_KEY, idempotencyKey);
-    Claim claim = idempotencyStore.claim(idempotencyKey, fingerprint(request));
-    metrics.idempotencyClaim(claimResult(claim));
-    if (claim instanceof Claim.Completed completed) {
-      return new Replayed(getPaymentById(completed.paymentId()));
-    }
-    if (claim instanceof Claim.InProgress) {
-      return new KeyInUse();
-    }
-    if (claim instanceof Claim.Mismatch) {
-      return new KeyMismatch();
-    }
-
-    PaymentRequestResult result = authorizeAndStore(request, idempotencyKey);
-    if (result instanceof Created created) {
-      idempotencyStore.complete(idempotencyKey, created.payment().id());
-    }
-    return result;
+    return idempotency.run(idempotencyKey, request, () -> authorizeAndStore(request));
   }
 
-  /**
-   * Asks the bank and stores the Payment if it decided. On No Decision nothing is stored and the
-   * Idempotency Key, if any, is released so the Merchant can retry. Only No Decision releases it:
-   * once the bank has decided, a retry must never reach the bank again (docs/adr/0002).
-   */
-  private PaymentRequestResult authorizeAndStore(PaymentRequest request, String idempotencyKey) {
+  /** Asks the bank and stores the Payment if it decided; on No Decision nothing is stored. */
+  private PaymentRequestResult authorizeAndStore(PaymentRequest request) {
     BankOutcome outcome = bank.authorize(request);
     if (outcome instanceof BankOutcome.NoDecision noDecision) {
-      if (idempotencyKey != null) {
-        idempotencyStore.release(idempotencyKey);
-      }
       return new PaymentRequestResult.NoDecision(noDecision.reason());
     }
     Decided decision = (Decided) outcome;
@@ -161,38 +125,6 @@ public class PaymentGatewayService {
       LOG.info("Idempotency key still in progress");
     } else if (result instanceof KeyMismatch) {
       LOG.warn("Idempotency key reused for a different request");
-    }
-  }
-
-  private static ClaimResult claimResult(Claim claim) {
-    if (claim instanceof Claim.Completed) {
-      return ClaimResult.REPLAYED;
-    }
-    if (claim instanceof Claim.InProgress) {
-      return ClaimResult.IN_PROGRESS;
-    }
-    if (claim instanceof Claim.Mismatch) {
-      return ClaimResult.MISMATCH;
-    }
-    return ClaimResult.NEW;
-  }
-
-  // Hashes the parsed fields, so retries that differ only in JSON whitespace or field order match.
-  // The fields are already validated, so none can contain the separator.
-  private static String fingerprint(PaymentRequest request) {
-    String fields = String.join("|",
-        request.cardNumber(),
-        request.expiryMonth().toString(),
-        request.expiryYear().toString(),
-        request.currency(),
-        request.amount().toString(),
-        request.cvv());
-    try {
-      byte[] hash = MessageDigest.getInstance("SHA-256")
-          .digest(fields.getBytes(StandardCharsets.UTF_8));
-      return HexFormat.of().formatHex(hash);
-    } catch (NoSuchAlgorithmException e) {
-      throw new IllegalStateException("SHA-256 is not available", e);
     }
   }
 }

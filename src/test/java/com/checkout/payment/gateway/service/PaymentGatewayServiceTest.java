@@ -1,7 +1,6 @@
 package com.checkout.payment.gateway.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.checkout.payment.gateway.client.BankOutcome;
 import com.checkout.payment.gateway.client.BankOutcome.Decided;
@@ -15,8 +14,6 @@ import com.checkout.payment.gateway.observability.PaymentMetrics;
 import com.checkout.payment.gateway.repository.IdempotencyStore;
 import com.checkout.payment.gateway.repository.PaymentsRepository;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Created;
-import com.checkout.payment.gateway.service.PaymentRequestResult.KeyInUse;
-import com.checkout.payment.gateway.service.PaymentRequestResult.KeyMismatch;
 import com.checkout.payment.gateway.service.PaymentRequestResult.NoDecision;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Rejected;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Replayed;
@@ -34,22 +31,22 @@ import org.junit.jupiter.params.provider.EnumSource;
 /**
  * The payment flow against an in-memory Acquiring Bank: no Spring, no HTTP, no waiting. Every
  * outcome is a {@link PaymentRequestResult}, so each test asserts on the value returned.
+ *
+ * <p>Covers what the flow itself owns: validation, asking the bank, storing, and counting each
+ * outcome once. The Idempotency Key protocol is tested through {@link Idempotency} in
+ * {@code IdempotencyTest}.
  */
 class PaymentGatewayServiceTest {
 
   private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-12-07T10:00:00Z"),
       ZoneOffset.UTC);
 
-  /** Records what was stored, and can be told to fail. */
+  /** Records what was stored. */
   private static class RecordingPaymentsRepository extends PaymentsRepository {
     final List<Payment> added = new ArrayList<>();
-    boolean failOnAdd;
 
     @Override
     public void add(Payment payment) {
-      if (failOnAdd) {
-        throw new IllegalStateException("storage unavailable");
-      }
       added.add(payment);
       super.add(payment);
     }
@@ -58,9 +55,10 @@ class PaymentGatewayServiceTest {
   private final FakeAcquiringBank bank = new FakeAcquiringBank();
   private final RecordingPaymentsRepository payments = new RecordingPaymentsRepository();
   private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+  private final PaymentMetrics metrics = new PaymentMetrics(registry);
   private final PaymentGatewayService service = new PaymentGatewayService(
-      payments, new IdempotencyStore(), new PaymentRequestValidator(CLOCK, 10), bank,
-      new PaymentMetrics(registry));
+      payments, new PaymentRequestValidator(CLOCK, 10),
+      new Idempotency(new IdempotencyStore(), payments, metrics), bank, metrics);
 
   private static PaymentRequest validRequest() {
     return new PaymentRequest("2222405343248877", 4, 2027, "GBP", 1050L, "123");
@@ -131,18 +129,8 @@ class PaymentGatewayServiceTest {
     assertThat(processed("no_decision_" + reason.name().toLowerCase())).isEqualTo(1);
   }
 
-  @Test
-  void whenBankGaveNoDecisionThenARetryWithTheSameKeyReachesTheBankAgain() {
-    bank.willReturn(new BankOutcome.NoDecision(Reason.TIMEOUT));
-    assertThat(service.processPayment(validRequest(), "key-1")).isInstanceOf(NoDecision.class);
-
-    bank.willReturn(new Decided(true, "auth-1"));
-    PaymentRequestResult retry = service.processPayment(validRequest(), "key-1");
-
-    assertThat(retry).isInstanceOf(Created.class);
-    assertThat(bank.calls()).isEqualTo(2);
-  }
-
+  // Validation runs before the Idempotency Key is claimed, so a Rejected request leaves the key
+  // free for the corrected one (docs/adr/0002).
   @Test
   void whenRequestWasRejectedThenACorrectedRetryWithTheSameKeyIsProcessed() {
     assertThat(service.processPayment(validRequest(0), "key-1")).isInstanceOf(Rejected.class);
@@ -151,36 +139,13 @@ class PaymentGatewayServiceTest {
   }
 
   @Test
-  void whenBankDecidedThenARetryIsReplayedWithoutCallingTheBankOrCountingAgain() {
-    Payment first = ((Created) service.processPayment(validRequest(), "key-1")).payment();
+  void whenRequestIsReplayedThenItIsNotCountedAsProcessedAgain() {
+    service.processPayment(validRequest(), "key-1");
     double countedAfterFirst = processedTotal();
 
     PaymentRequestResult retry = service.processPayment(validRequest(), "key-1");
 
-    assertThat(retry).isEqualTo(new Replayed(first));
-    assertThat(bank.calls()).isEqualTo(1);
+    assertThat(retry).isInstanceOf(Replayed.class);
     assertThat(processedTotal()).isEqualTo(countedAfterFirst);
-  }
-
-  @Test
-  void whenKeyIsReusedForADifferentRequestThenItIsAMismatch() {
-    service.processPayment(validRequest(1050), "key-1");
-
-    assertThat(service.processPayment(validRequest(9900), "key-1"))
-        .isEqualTo(new KeyMismatch());
-    assertThat(bank.calls()).isEqualTo(1);
-  }
-
-  // Regression: the key used to be released on any exception, so a failure after the bank had
-  // decided let a retry reach the bank a second time. Only No Decision may release it.
-  @Test
-  void whenSomethingFailsAfterTheBankDecidedThenARetryNeverReachesTheBankAgain() {
-    payments.failOnAdd = true;
-    assertThatThrownBy(() -> service.processPayment(validRequest(), "key-1"))
-        .isInstanceOf(IllegalStateException.class);
-
-    payments.failOnAdd = false;
-    assertThat(service.processPayment(validRequest(), "key-1")).isEqualTo(new KeyInUse());
-    assertThat(bank.calls()).isEqualTo(1);
   }
 }
