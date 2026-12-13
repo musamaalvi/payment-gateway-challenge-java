@@ -197,6 +197,16 @@ class PaymentGatewayControllerTest {
   }
 
   @Test
+  void whenExpiryMonthHasALeadingZeroThenItIsRejectedNamingTheField() throws Exception {
+    postPayment(paymentJson("2222405343248877").replace("\"expiry_month\": 4",
+        "\"expiry_month\": 04"))
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.errors[0].field").value("expiry_month"))
+        .andExpect(jsonPath("$.errors[0].message")
+            .value("must be a number without leading zeros, e.g. 4 not 04"));
+  }
+
+  @Test
   void whenAmountHasADecimalPartThenItIsRejected() throws Exception {
     postPayment(paymentJson("2222405343248877").replace("1050", "10.5"))
         .andExpect(status().isBadRequest())

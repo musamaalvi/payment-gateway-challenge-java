@@ -5,6 +5,7 @@ import com.checkout.payment.gateway.model.RejectedResponse;
 import com.checkout.payment.gateway.model.ValidationError;
 import com.checkout.payment.gateway.observability.PaymentMetrics;
 import com.checkout.payment.gateway.observability.PaymentMetrics.Outcome;
+import com.fasterxml.jackson.core.JsonParseException;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import java.util.List;
 import java.util.Optional;
@@ -32,8 +33,11 @@ public class CommonExceptionHandler {
   // These never reach the service, so they are counted here; the currency could not be read.
   @ExceptionHandler(HttpMessageNotReadableException.class)
   public ResponseEntity<RejectedResponse> handleUnreadable(HttpMessageNotReadableException ex) {
-    ValidationError error = fieldOf(ex)
-        .map(field -> new ValidationError(field, "has an invalid type or value"))
+    ValidationError error = leadingZeroField(ex)
+        .map(field -> new ValidationError(field,
+            "must be a number without leading zeros, e.g. 4 not 04"))
+        .or(() -> fieldOf(ex).map(field -> new ValidationError(field,
+            "has an invalid type or value")))
         .orElse(new ValidationError("body", "must be a valid JSON object"));
     LOG.info("Payment request rejected: {}", error);
     metrics.paymentProcessed(Outcome.REJECTED, null);
@@ -50,6 +54,18 @@ public class CommonExceptionHandler {
     if (ex.getCause() instanceof JsonMappingException mappingException
         && !mappingException.getPath().isEmpty()) {
       return Optional.ofNullable(mappingException.getPath().get(0).getFieldName());
+    }
+    return Optional.empty();
+  }
+
+  // JSON forbids leading zeros in numbers, so "expiry_month": 04 fails while parsing, before any
+  // field is mapped. The parser still knows which field it was reading.
+  private static Optional<String> leadingZeroField(HttpMessageNotReadableException ex) {
+    if (ex.getCause() instanceof JsonParseException parseException
+        && parseException.getOriginalMessage().contains("Leading zeroes not allowed")
+        && parseException.getProcessor() != null) {
+      return Optional.ofNullable(
+          parseException.getProcessor().getParsingContext().getCurrentName());
     }
     return Optional.empty();
   }
