@@ -6,7 +6,6 @@ import com.checkout.payment.gateway.model.ValidationError;
 import com.checkout.payment.gateway.observability.PaymentMetrics;
 import com.checkout.payment.gateway.observability.PaymentMetrics.Outcome;
 import com.fasterxml.jackson.core.JsonParseException;
-import com.fasterxml.jackson.databind.JsonMappingException;
 import java.util.List;
 import java.util.Optional;
 import org.slf4j.Logger;
@@ -28,16 +27,15 @@ public class CommonExceptionHandler {
     this.metrics = metrics;
   }
 
-  // Malformed JSON, wrong JSON types and out-of-range numbers are Rejected like any other invalid
-  // input. The exception message is not echoed back because it can contain the submitted values.
+  // A body that is not a JSON object cannot be read at all, so it is Rejected with this one error.
+  // Wrong field types are not handled here: the controller reads them so every error is reported.
+  // The exception message is not echoed back because it can contain the submitted values.
   // These never reach the service, so they are counted here; the currency could not be read.
   @ExceptionHandler(HttpMessageNotReadableException.class)
   public ResponseEntity<RejectedResponse> handleUnreadable(HttpMessageNotReadableException ex) {
     ValidationError error = leadingZeroField(ex)
         .map(field -> new ValidationError(field,
             "must be a number without leading zeros, e.g. 4 not 04"))
-        .or(() -> fieldOf(ex).map(field -> new ValidationError(field,
-            "has an invalid type or value")))
         .orElse(new ValidationError("body", "must be a valid JSON object"));
     LOG.info("Payment request rejected: {}", error);
     metrics.paymentProcessed(Outcome.REJECTED, null);
@@ -48,14 +46,6 @@ public class CommonExceptionHandler {
   public ResponseEntity<ErrorResponse> handleNotFound(PaymentNotFoundException ex) {
     LOG.debug(ex.getMessage());
     return new ResponseEntity<>(new ErrorResponse("Payment not found"), HttpStatus.NOT_FOUND);
-  }
-
-  private static Optional<String> fieldOf(HttpMessageNotReadableException ex) {
-    if (ex.getCause() instanceof JsonMappingException mappingException
-        && !mappingException.getPath().isEmpty()) {
-      return Optional.ofNullable(mappingException.getPath().get(0).getFieldName());
-    }
-    return Optional.empty();
   }
 
   // JSON forbids leading zeros in numbers, so "expiry_month": 04 fails while parsing, before any

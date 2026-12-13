@@ -15,6 +15,7 @@ import com.checkout.payment.gateway.service.PaymentRequestResult.KeyMismatch;
 import com.checkout.payment.gateway.service.PaymentRequestResult.NoDecision;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Rejected;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Replayed;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
@@ -58,9 +59,15 @@ public class PaymentGatewayController {
           content = @Content(schema = @Schema(implementation = ErrorResponse.class))),
       @ApiResponse(responseCode = "504", description = "No Decision: the bank timed out",
           content = @Content(schema = @Schema(implementation = ErrorResponse.class)))})
-  public ResponseEntity<?> processPayment(@RequestBody PaymentRequest request,
+  public ResponseEntity<?> processPayment(
+      @io.swagger.v3.oas.annotations.parameters.RequestBody(content = @Content(
+          mediaType = "application/json",
+          schema = @Schema(implementation = PaymentRequest.class)))
+      @RequestBody ObjectNode body,
       @RequestHeader(value = IDEMPOTENCY_KEY_HEADER, required = false) String idempotencyKey) {
-    return toResponse(paymentGatewayService.processPayment(request, idempotencyKey));
+    PaymentRequestReader.Read read = PaymentRequestReader.read(body);
+    return toResponse(paymentGatewayService.processPayment(
+        read.request(), read.invalidTypeFields(), idempotencyKey));
   }
 
   // The id is taken as a String so a malformed id is a 404 like any unknown id, not a 400.

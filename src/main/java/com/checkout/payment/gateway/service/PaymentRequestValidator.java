@@ -33,48 +33,67 @@ public class PaymentRequestValidator {
   }
 
   public List<ValidationError> validate(PaymentRequest request) {
-    List<ValidationError> errors = new ArrayList<>();
+    return validate(request, Set.of());
+  }
 
-    if (request.cardNumber() == null) {
-      errors.add(required("card_number"));
-    } else if (!CARD_NUMBER.matcher(request.cardNumber()).matches()) {
+  /**
+   * As {@link #validate(PaymentRequest)}, for a request read from JSON where some fields had the
+   * wrong JSON type. Those fields arrive as null and are reported as invalid rather than missing,
+   * in order with every other error.
+   *
+   * @param invalidTypeFields JSON names of the fields that had the wrong type
+   */
+  public List<ValidationError> validate(PaymentRequest request, Set<String> invalidTypeFields) {
+    List<ValidationError> errors = new ArrayList<>();
+    Presence presence = new Presence(invalidTypeFields, errors);
+
+    if (presence.check("card_number", request.cardNumber())
+        && !CARD_NUMBER.matcher(request.cardNumber()).matches()) {
       errors.add(new ValidationError("card_number", "must be 14 to 19 digits"));
     }
 
     boolean monthValid = false;
-    if (request.expiryMonth() == null) {
-      errors.add(required("expiry_month"));
-    } else if (request.expiryMonth() < 1 || request.expiryMonth() > 12) {
-      errors.add(new ValidationError("expiry_month", "must be between 1 and 12"));
-    } else {
-      monthValid = true;
+    if (presence.check("expiry_month", request.expiryMonth())) {
+      if (request.expiryMonth() < 1 || request.expiryMonth() > 12) {
+        errors.add(new ValidationError("expiry_month", "must be between 1 and 12"));
+      } else {
+        monthValid = true;
+      }
     }
 
-    if (request.expiryYear() == null) {
-      errors.add(required("expiry_year"));
-    } else if (monthValid) {
+    if (presence.check("expiry_year", request.expiryYear()) && monthValid) {
       validateExpiryDate(request.expiryMonth(), request.expiryYear(), errors);
     }
 
-    if (request.currency() == null) {
-      errors.add(required("currency"));
-    } else if (!CURRENCIES.contains(request.currency())) {
+    if (presence.check("currency", request.currency())
+        && !CURRENCIES.contains(request.currency())) {
       errors.add(new ValidationError("currency", "must be one of GBP, USD, EUR"));
     }
 
-    if (request.amount() == null) {
-      errors.add(required("amount"));
-    } else if (request.amount() <= 0) {
+    if (presence.check("amount", request.amount()) && request.amount() <= 0) {
       errors.add(new ValidationError("amount", "must be greater than 0"));
     }
 
-    if (request.cvv() == null) {
-      errors.add(required("cvv"));
-    } else if (!CVV.matcher(request.cvv()).matches()) {
+    if (presence.check("cvv", request.cvv()) && !CVV.matcher(request.cvv()).matches()) {
       errors.add(new ValidationError("cvv", "must be 3 or 4 digits"));
     }
 
     return errors;
+  }
+
+  /** Reports a field that had the wrong type or is missing; true if its rules should run. */
+  private record Presence(Set<String> invalidTypeFields, List<ValidationError> errors) {
+    boolean check(String field, Object value) {
+      if (invalidTypeFields.contains(field)) {
+        errors.add(new ValidationError(field, "has an invalid type or value"));
+        return false;
+      }
+      if (value == null) {
+        errors.add(new ValidationError(field, "is required"));
+        return false;
+      }
+      return true;
+    }
   }
 
   /**
@@ -106,9 +125,5 @@ public class PaymentRequestValidator {
 
   private static long monthIndex(int year, int month) {
     return year * 12L + month;
-  }
-
-  private static ValidationError required(String field) {
-    return new ValidationError(field, "is required");
   }
 }

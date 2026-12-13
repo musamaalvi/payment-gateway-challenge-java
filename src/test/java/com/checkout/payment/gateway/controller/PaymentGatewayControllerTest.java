@@ -172,6 +172,33 @@ class PaymentGatewayControllerTest {
   }
 
   @Test
+  void whenAFieldHasTheWrongTypeThenOtherInvalidFieldsAreStillReported() throws Exception {
+    postPayment("""
+        {
+          "card_number": "2222405343248878",
+          "expiry_month": 12,
+          "expiry_year": 2222028,
+          "currency": "USD",
+          "amount": 1.0,
+          "cvv": "12342222"
+        }
+        """)
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.status").value("Rejected"))
+        .andExpect(jsonPath("$.errors[*].field").value(contains("expiry_date", "amount", "cvv")))
+        .andExpect(jsonPath("$.errors[1].message").value("has an invalid type or value"));
+
+    bank.verify(0, postRequestedFor(urlEqualTo("/payments")));
+  }
+
+  @Test
+  void whenBodyIsNotAJsonObjectThenItIsRejected() throws Exception {
+    postPayment("[1, 2]")
+        .andExpect(status().isBadRequest())
+        .andExpect(jsonPath("$.errors[*].field").value(contains("body")));
+  }
+
+  @Test
   void whenBodyIsNotJsonThenItIsRejected() throws Exception {
     postPayment("{not json")
         .andExpect(status().isBadRequest())

@@ -36,4 +36,14 @@ class ApiDocsTest {
         .andExpect(jsonPath(POST_RESPONSES + "['502']").exists())
         .andExpect(jsonPath(POST_RESPONSES + "['504']").exists());
   }
+
+  // The body is read as raw JSON so every error can be reported, so its schema is annotated.
+  @Test
+  void whenApiDocsAreRequestedThenThePaymentRequestSchemaIsDescribed() throws Exception {
+    mvc.perform(get("/v3/api-docs"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath(
+            "$.paths['/payments'].post.requestBody.content['application/json'].schema.$ref")
+            .value("#/components/schemas/PaymentRequest"));
+  }
 }

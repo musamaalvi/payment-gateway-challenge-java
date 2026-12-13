@@ -8,6 +8,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -52,6 +53,19 @@ class PaymentRequestValidatorTest {
 
     assertThat(errors).extracting(ValidationError::field).containsExactly(
         "card_number", "expiry_month", "currency", "amount", "cvv");
+  }
+
+  @Test
+  void whenFieldsHadTheWrongJsonTypeThenTheyAreReportedInOrderWithTheOtherErrors() {
+    // A field with the wrong JSON type arrives as null; it is reported as invalid, not missing.
+    List<ValidationError> errors = validator.validate(
+        request("2222405343248877", null, 2027, "GBP", null, "12"),
+        Set.of("expiry_month", "amount"));
+
+    assertThat(errors).containsExactly(
+        new ValidationError("expiry_month", "has an invalid type or value"),
+        new ValidationError("amount", "has an invalid type or value"),
+        new ValidationError("cvv", "must be 3 or 4 digits"));
   }
 
   @ParameterizedTest

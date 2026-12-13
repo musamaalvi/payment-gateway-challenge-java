@@ -61,7 +61,7 @@ A replayed Declined payment stays Declined. To genuinely try again, use a new ke
   - Expiry month: 1–12. Expiry month/year must be no earlier than the current month (a card is valid until the end of its expiry month) and no later than 10 years ahead. The limit is set by `payment.validation.max-expiry-years`; the clock is UTC.
   - Currency: exactly `GBP`, `USD` or `EUR`. Lowercase is rejected rather than normalised.
   - Amount: integer in minor units, greater than 0, held as a `long` (an `int` would cap a GBP payment at about £21m).
-  - JSON types must match: a numeric `card_number`, a string `expiry_month` or a decimal `amount` is Rejected rather than silently converted. Unknown extra fields are ignored.
+  - JSON types must match: a numeric `card_number`, a string `expiry_month` or a decimal `amount` is Rejected rather than silently converted. The body is read field by field, so a wrong type is reported together with every other invalid field. Only a body that is not valid JSON at all (for example `04`, which JSON forbids) stops at one error. Unknown extra fields are ignored.
 - **Card data is minimised.** The full card number and CVV are never stored, returned or logged; only the last four digits are kept. The bank's authorization code is stored but not returned, as the spec does not list it.
 - **Validation lives in one plain class** (`PaymentRequestValidator`) rather than Bean Validation annotations, so every rule is in one place, all errors are collected, and the clock and limit are injected for testing.
 - **Storage is the in-memory repository** the template provides, made thread-safe with a `ConcurrentHashMap`.

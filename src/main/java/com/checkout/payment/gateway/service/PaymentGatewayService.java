@@ -20,6 +20,7 @@ import com.checkout.payment.gateway.service.PaymentRequestResult.Rejected;
 import com.checkout.payment.gateway.service.PaymentRequestResult.Replayed;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,13 +68,26 @@ public class PaymentGatewayService {
    * @return how the Payment Request ended; never throws for an expected outcome
    */
   public PaymentRequestResult processPayment(PaymentRequest request, String idempotencyKey) {
-    PaymentRequestResult result = process(request, idempotencyKey);
+    return processPayment(request, Set.of(), idempotencyKey);
+  }
+
+  /**
+   * As {@link #processPayment(PaymentRequest, String)}, for a request read from JSON where some
+   * fields had the wrong JSON type. Those fields are Rejected along with every other error.
+   *
+   * @param invalidTypeFields JSON names of the fields that had the wrong type
+   */
+  public PaymentRequestResult processPayment(PaymentRequest request,
+      Set<String> invalidTypeFields, String idempotencyKey) {
+    PaymentRequestResult result = process(request, invalidTypeFields, idempotencyKey);
     record(result, request.currency());
     return result;
   }
 
-  private PaymentRequestResult process(PaymentRequest request, String idempotencyKey) {
-    List<ValidationError> errors = new ArrayList<>(validator.validate(request));
+  private PaymentRequestResult process(PaymentRequest request, Set<String> invalidTypeFields,
+      String idempotencyKey) {
+    List<ValidationError> errors =
+        new ArrayList<>(validator.validate(request, invalidTypeFields));
     errors.addAll(validator.validateIdempotencyKey(idempotencyKey));
     if (!errors.isEmpty()) {
       return new Rejected(errors);
